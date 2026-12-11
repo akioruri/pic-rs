@@ -21,7 +21,7 @@ jobs:
       ARTIFACT: pic-rs-windows-x86_64.exe
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: rust-toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,7 +58,7 @@ jobs:
       ARTIFACT: pic-rs-macos-arm64.tar.gz
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: rust-toolchain
         uses: dtolnay/rust-toolchain@stable
