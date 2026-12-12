@@ -1,11 +1,11 @@
-use crate::backend::{config_get_str, Backend, UploadResult};
+use crate::backend::{Backend, UploadResult, config_get_str, encode_path};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
-    sign, PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
-    UriPathNormalizationMode,
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
+    UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
-use reqwest::blocking::Client;
+use reqwest::{Url, blocking::Client, redirect::Policy};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::time::SystemTime;
@@ -15,9 +15,9 @@ pub struct S3Uploader {
     secret_access_key: String,
     region: String,
     bucket: String,
-    endpoint_url: String,
+    endpoint_url: Option<Url>,
     path: String,
-    public_url_base: Option<String>,
+    public_url_base: Option<Url>,
     client: Client,
 }
 
@@ -39,32 +39,33 @@ impl Backend for S3Uploader {
             .unwrap_or(file_path);
         let extension = path.extension().and_then(|n| n.to_str()).unwrap_or("");
 
-        // file_stem 可能含空格/中文等非 URI 合法字符,需 percent-encode
         let key = if extension.is_empty() {
-            format!("{}{}-{}", self.path, encode_uri_path(file_stem), content_hash)
+            format!("{}{file_stem}-{content_hash}", self.path)
         } else {
-            format!(
-                "{}{}-{}.{}",
-                self.path,
-                encode_uri_path(file_stem),
-                content_hash,
-                encode_uri_path(extension)
-            )
+            format!("{}{file_stem}-{content_hash}.{extension}", self.path)
         };
 
-        let (url, host) = self.build_put_url(&key)?;
+        let key = encode_path(&key)?;
+        let url = self.build_put_url(&key)?;
+        let mut http_req = http::Request::put(url.as_str()).body(())?;
+        let host = http_req.uri().authority().ok_or("上传 URL 缺少 host")?;
 
         let signable = SignableRequest::new(
             "PUT",
-            &url,
+            url.as_str(),
             std::iter::once(("host", host.as_str())),
             SignableBody::Bytes(&body),
         )
         .map_err(|e| format!("构建签名请求失败: {}", e))?;
 
-        let identity =
-            Credentials::new(&self.access_key_id, &self.secret_access_key, None, None, "pic-rs")
-                .into();
+        let identity = Credentials::new(
+            &self.access_key_id,
+            &self.secret_access_key,
+            None,
+            None,
+            "pic-rs",
+        )
+        .into();
 
         let mut settings = SigningSettings::default();
         settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
@@ -85,49 +86,40 @@ impl Backend for S3Uploader {
             .map_err(|e| format!("签名失败: {}", e))?
             .into_parts();
 
-        // 应用签名到 http::Request,拿到 header
-        let mut http_req = http::Request::builder()
-            .method("PUT")
-            .uri(&url)
-            .body(())
-            .map_err(|e| format!("构建请求失败: {}", e))?;
         instructions.apply_to_request_http1x(&mut http_req);
 
-        // 把签名 header 复制到 reqwest 请求
-        let mut req = self.client.put(&url).body(body);
-        for (name, value) in http_req.headers() {
-            req = req.header(name, value);
-        }
-
-        let resp = req.send()?;
+        let resp = self
+            .client
+            .put(url.clone())
+            .headers(http_req.into_parts().0.headers)
+            .body(body)
+            .send()?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().unwrap_or_default();
             return Err(format!("S3 上传失败: HTTP {} {}", status, text).into());
         }
 
-        Ok(self.public_url(&key))
+        Ok(self.public_url(&key, url).into())
     }
 }
 
 impl S3Uploader {
-    pub fn new(
-        backend_name: &str,
-        cfg: &toml::Table,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let access_key_id =
-            config_get_str(backend_name, cfg, "access_key_id", None)?.to_string();
+    pub fn new(backend_name: &str, cfg: &toml::Table) -> Result<Self, Box<dyn std::error::Error>> {
+        let access_key_id = config_get_str(backend_name, cfg, "access_key_id", None)?.to_string();
         let secret_access_key =
             config_get_str(backend_name, cfg, "secret_access_key", None)?.to_string();
         let region = config_get_str(backend_name, cfg, "region", None)?.to_string();
         let bucket = config_get_str(backend_name, cfg, "bucket", None)?.to_string();
-        let endpoint_url =
-            config_get_str(backend_name, cfg, "endpoint_url", Some(""))?.to_string();
+        let endpoint_url = parse_base_url(
+            "endpoint_url",
+            config_get_str(backend_name, cfg, "endpoint_url", Some(""))?,
+        )?;
         let path = config_get_str(backend_name, cfg, "path", Some(""))?.to_string();
-        let public_url_base = {
-            let s = config_get_str(backend_name, cfg, "public_url_base", Some(""))?.to_string();
-            if s.is_empty() { None } else { Some(s) }
-        };
+        let public_url_base = parse_base_url(
+            "public_url_base",
+            config_get_str(backend_name, cfg, "public_url_base", Some(""))?,
+        )?;
 
         Ok(Self {
             access_key_id,
@@ -137,75 +129,91 @@ impl S3Uploader {
             endpoint_url,
             path,
             public_url_base,
-            client: Client::new(),
+            client: Client::builder().redirect(Policy::none()).build()?,
         })
     }
 
-    /// 计算 PUT 用的 URL 和 Host header(签名需要 host)
-    fn build_put_url(&self, key: &str) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(endpoint) = self.non_empty_endpoint() {
-            // 自定义端点(RustFS/MinIO/R2/B2):path-style
-            let url = format!(
-                "{}/{}/{}",
-                endpoint.trim_end_matches('/'),
-                self.bucket,
-                key
-            );
-            // Host header 要带端口(非标淮端口),用 authority() 而不是 host()
-            let host = http::Uri::try_from(&url)?
-                .authority()
-                .ok_or("endpoint_url 缺少 host")?
-                .to_string();
-            Ok((url, host))
+    fn build_put_url(&self, key: &str) -> UploadResult<Url> {
+        if let Some(endpoint) = &self.endpoint_url {
+            Ok(append_path(endpoint, &format!("{}/{key}", self.bucket)))
         } else {
-            // AWS 标准:virtual-hosted-style
-            let url = format!(
+            Ok(Url::parse(&format!(
                 "https://{}.s3.{}.amazonaws.com/{}",
                 self.bucket, self.region, key
-            );
-            let host = format!("{}.s3.{}.amazonaws.com", self.bucket, self.region);
-            Ok((url, host))
+            ))?)
         }
     }
 
-    fn public_url(&self, key: &str) -> String {
+    fn public_url(&self, key: &str, upload_url: Url) -> Url {
         if let Some(base) = &self.public_url_base {
-            format!("{}/{}", base.trim_end_matches('/'), key)
-        } else if let Some(endpoint) = self.non_empty_endpoint() {
-            format!(
-                "{}/{}/{}",
-                endpoint.trim_end_matches('/'),
-                self.bucket,
-                key
-            )
+            append_path(base, key)
         } else {
-            format!(
-                "https://{}.s3.{}.amazonaws.com/{}",
-                self.bucket, self.region, key
-            )
-        }
-    }
-
-    fn non_empty_endpoint(&self) -> Option<&str> {
-        if self.endpoint_url.is_empty() {
-            None
-        } else {
-            Some(&self.endpoint_url)
+            upload_url
         }
     }
 }
 
-/// RFC 3986 unreserved 字符以外的字节都 percent-encode。
-/// 用于 file_stem / extension 这类可能含空格、中文等任意字符的字段。
-fn encode_uri_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
+fn parse_base_url(field: &str, value: &str) -> Result<Option<Url>, Box<dyn std::error::Error>> {
+    if value.is_empty() {
+        return Ok(None);
     }
-    out
+    let url = Url::parse(value).map_err(|err| format!("{field} 无效: {err}"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(format!("{field} 必须为不含凭据、查询参数或片段的 HTTP(S) 地址").into());
+    }
+    Ok(Some(url))
+}
+
+fn append_path(base: &Url, encoded_path: &str) -> Url {
+    let mut url = base.clone();
+    url.set_path(&format!(
+        "{}/{encoded_path}",
+        base.path().trim_end_matches('/')
+    ));
+    url
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_upload_and_public_urls_with_the_same_object_path() {
+        let config = toml::from_str(
+            r#"
+            access_key_id = "test"
+            secret_access_key = "test"
+            region = "us-east-1"
+            bucket = "pictures"
+            endpoint_url = "http://localhost:9000/s3%20proxy/"
+            public_url_base = "https://cdn.example.com/assets/"
+            "#,
+        )
+        .unwrap();
+        let uploader = S3Uploader::new("s3", &config).unwrap();
+        let key = encode_path("中文 #?%//photo-12345678.png").unwrap();
+        let upload = uploader.build_put_url(&key).unwrap();
+        assert_eq!(
+            upload.as_str(),
+            "http://localhost:9000/s3%20proxy/pictures/%E4%B8%AD%E6%96%87%20%23%3F%25//photo-12345678.png"
+        );
+        assert_eq!(
+            uploader.public_url(&key, upload).as_str(),
+            "https://cdn.example.com/assets/%E4%B8%AD%E6%96%87%20%23%3F%25//photo-12345678.png"
+        );
+    }
+
+    #[test]
+    fn rejects_paths_that_url_parsing_would_reinterpret() {
+        assert!(encode_path("images/../photo.png").is_err());
+        assert!(encode_path("images/./photo.png").is_err());
+        assert!(parse_base_url("endpoint_url", "https://example.com/#s3").is_err());
+        assert!(parse_base_url("public_url_base", "https://example.com/?s3").is_err());
+    }
 }

@@ -97,8 +97,13 @@ path = "images/"
 `[backends.<name>]` table, and the name itself must be either `github` or `s3` —
 backends are keyed by name, not by a `type` field.
 
-`path` is concatenated directly with the file name, so it must end with `/`
-unless it is empty.
+Set `path` to the literal repository or object prefix. For example, use
+`my images/` for a folder with a space. The CLI percent-encodes the prefix
+and file name in the URL and preserves `/` separators. A nonempty directory
+prefix needs a trailing `/`. If an existing prefix uses URL escapes, replace
+them with the original characters to keep targeting the same folder. The CLI
+rejects `.` and `..` segments because URL clients can resolve them to a
+different path.
 
 ### GitHub options
 
@@ -132,6 +137,9 @@ URL construction:
 - The printed URL uses `public_url_base` when set; otherwise it falls back to
   the endpoint-style or AWS URL above.
 
+Both base URLs accept HTTP(S) addresses with optional path prefixes. Credentials,
+query strings and fragments are disallowed in these addresses.
+
 ## Usage
 
 ```sh
@@ -154,8 +162,6 @@ uploaded but their URLs are not printed.
 - Files without an extension get no trailing dot
 - GitHub: if the computed path already exists, its blob SHA is fetched and the
   content is updated in place, so identical uploads are no-ops
-- S3: characters outside the RFC 3986 unreserved set in the file name are
-  percent-encoded before being used as the key
 
 ## Releases and CI
 

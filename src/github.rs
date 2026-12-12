@@ -1,4 +1,4 @@
-use crate::backend::{config_get_str, Backend, UploadResult};
+use crate::backend::{Backend, UploadResult, config_get_str, encode_path};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
@@ -38,7 +38,7 @@ impl Backend for GitHubUploader {
             format!("{}-{}.{}", file_stem, content_hash, extension)
         };
 
-        let url = self.api_url(&new_file_name);
+        let (url, raw_url) = self.urls(&new_file_name)?;
 
         // 检查是否已存在
         let resp = self
@@ -86,15 +86,42 @@ impl Backend for GitHubUploader {
             return Err(format!("GitHub API 错误: {}", body).into());
         }
 
-        Ok(self.raw_url(&new_file_name))
+        Ok(raw_url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_object_path_and_raw_branch() {
+        let config = toml::from_str(
+            r#"
+            token = "test"
+            repo = "owner/pictures"
+            branch = "album/2026#12"
+            path = "相册/100% #?/"
+            "#,
+        )
+        .unwrap();
+        let uploader = GitHubUploader::new("github", &config).unwrap();
+        let (api, raw) = uploader.urls("封面 #?%2F-12345678.png").unwrap();
+        let path =
+            "%E7%9B%B8%E5%86%8C/100%25%20%23%3F/%E5%B0%81%E9%9D%A2%20%23%3F%252F-12345678.png";
+        assert_eq!(
+            api,
+            format!("https://api.github.com/repos/owner/pictures/contents/{path}")
+        );
+        assert_eq!(
+            raw,
+            format!("https://raw.githubusercontent.com/owner/pictures/album/2026%2312/{path}")
+        );
     }
 }
 
 impl GitHubUploader {
-    pub fn new(
-        backend_name: &str,
-        cfg: &toml::Table,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(backend_name: &str, cfg: &toml::Table) -> Result<Self, Box<dyn std::error::Error>> {
         let token = config_get_str(backend_name, cfg, "token", None)?.to_string();
         let repo = config_get_str(backend_name, cfg, "repo", None)?.to_string();
         let branch = config_get_str(backend_name, cfg, "branch", Some("main"))?.to_string();
@@ -109,17 +136,15 @@ impl GitHubUploader {
         })
     }
 
-    fn api_url(&self, file_name: &str) -> String {
-        format!(
-            "https://api.github.com/repos/{}/contents/{}{}",
-            self.repo, self.path, file_name
-        )
-    }
-
-    fn raw_url(&self, file_name: &str) -> String {
-        format!(
-            "https://raw.githubusercontent.com/{}/{}/{}{}",
-            self.repo, self.branch, self.path, file_name
-        )
+    fn urls(&self, file_name: &str) -> UploadResult<(String, String)> {
+        let path = encode_path(&format!("{}{file_name}", self.path))?;
+        let branch = encode_path(&self.branch)?;
+        Ok((
+            format!("https://api.github.com/repos/{}/contents/{path}", self.repo),
+            format!(
+                "https://raw.githubusercontent.com/{}/{branch}/{path}",
+                self.repo
+            ),
+        ))
     }
 }

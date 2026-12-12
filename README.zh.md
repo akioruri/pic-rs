@@ -85,7 +85,11 @@ path = "images/"
 
 `default_backend` 指定要使用的后端表。它的值必须与某个 `[backends.<name>]` 表对应，并且 name 只能是 `github` 或 `s3` —— 后端是按表名选择的，而不是通过 `type` 字段。
 
-`path` 会直接与文件名拼接，因此除非留空，否则必须以 `/` 结尾。
+`path` 填写仓库目录或对象前缀的原始字符，例如 `我的 图片/`。程序会对
+URL 中的前缀和文件名做百分号编码，并保留 `/` 分隔符。非空目录前缀
+需要以 `/` 结尾。如果旧配置用了 URL 转义，请换回原始字符以继续指向
+同一目录。程序会拒绝 `.` 和 `..` 路径段，因为 URL 客户端可能将它们
+解析到其他路径。
 
 ### GitHub 选项
 
@@ -116,6 +120,8 @@ URL 构造规则：
 - 未设置 `endpoint_url`：上传到 `https://<bucket>.s3.<region>.amazonaws.com/<key>`（virtual-hosted style）。
 - 输出 URL 时优先使用 `public_url_base`；未设置则回退到上面的 endpoint 或 AWS 地址。
 
+这两个基础地址都使用 HTTP(S)，可以带路径前缀，禁止包含凭据、查询参数或片段。
+
 ## 用法
 
 ```sh
@@ -136,7 +142,6 @@ https://raw.githubusercontent.com/owner/picture-bed/main/images/screenshot-3f9a1
 - `photo.jpg` 会变成 `photo-<SHA-256 前 8 位十六进制>.jpg`
 - 没有扩展名的文件不会补出多余的句点
 - GitHub：若计算出的路径已存在，会先获取其 blob SHA 再原地更新内容，所以相同内容的上传是无操作
-- S3：文件名中 RFC 3986 非保留字符以外的字节会先做 percent-encode，再作为 key 使用
 
 ## 发布与 CI
 
