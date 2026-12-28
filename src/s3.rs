@@ -1,71 +1,95 @@
-use crate::backend::{Backend, UploadResult, config_get_str, encode_path};
+use crate::backend::{
+    Backend, UploadResult, client, config_get_str, directory, encode_path, http_error, send,
+};
+use crate::file::UploadFile;
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
     PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
     UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
-use reqwest::{Url, blocking::Client, redirect::Policy};
-use sha2::{Digest, Sha256};
-use std::fs;
+use reqwest::{Method, StatusCode, Url, blocking::Client};
 use std::time::SystemTime;
 
+const META_SHA: &str = "x-amz-meta-sha256";
+
 pub struct S3Uploader {
-    access_key_id: String,
-    secret_access_key: String,
+    credentials: Credentials,
     region: String,
     bucket: String,
     endpoint_url: Option<Url>,
     path: String,
     public_url_base: Option<Url>,
     client: Client,
+    skip_existing: bool,
 }
 
 impl Backend for S3Uploader {
-    fn upload(&self, file_path: &str) -> UploadResult<String> {
-        let body = fs::read(file_path)?;
+    fn upload(&self, file: UploadFile) -> UploadResult<String> {
+        let key = format!("{}{}", self.path, encode_path(&file.name)?);
+        let url = self.object_url(&key)?;
+        if self.skip_existing {
+            let head = self.signed_request(&url, None, SystemTime::now())?;
+            let response = send(head, "S3 查询对象")?;
+            match response.status() {
+                StatusCode::OK => {
+                    if response
+                        .headers()
+                        .get(META_SHA)
+                        .is_some_and(|v| v == file.sha256.as_str())
+                    {
+                        return Ok(self.public_url(&key, url).into());
+                    }
+                }
+                StatusCode::NOT_FOUND => {}
+                status => return Err(http_error("S3 查询对象", status)),
+            }
+        }
+        let put = self
+            .signed_request(&url, Some(&file), SystemTime::now())?
+            .body(file.body);
+        let response = send(put, "S3 上传")?;
+        if !response.status().is_success() {
+            return Err(http_error("S3 上传", response.status()));
+        }
+        Ok(self.public_url(&key, url).into())
+    }
+}
 
-        // 内容哈希取前 8 位作为去重后缀
-        let content_hash = {
-            let mut hasher = Sha256::new();
-            hasher.update(&body);
-            hex::encode(hasher.finalize())[..8].to_string()
-        };
-
-        let path = std::path::Path::new(file_path);
-        let file_stem = path
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or(file_path);
-        let extension = path.extension().and_then(|n| n.to_str()).unwrap_or("");
-
-        let key = if extension.is_empty() {
-            format!("{}{file_stem}-{content_hash}", self.path)
+impl S3Uploader {
+    fn signed_request(
+        &self,
+        url: &Url,
+        file: Option<&UploadFile>,
+        time: SystemTime,
+    ) -> UploadResult<reqwest::blocking::RequestBuilder> {
+        let method = if file.is_some() {
+            Method::PUT
         } else {
-            format!("{}{file_stem}-{content_hash}.{extension}", self.path)
+            Method::HEAD
         };
+        let mut http_req = http::Request::builder()
+            .method(method.clone())
+            .uri(url.as_str())
+            .body(())?;
+        let host = http_req
+            .uri()
+            .authority()
+            .ok_or("上传 URL 缺少 host")?
+            .clone();
+        let mut headers = vec![("host", host.as_str())];
+        let body = if let Some(file) = file {
+            headers.push(("content-type", file.content_type));
+            headers.push((META_SHA, file.sha256.as_str()));
+            SignableBody::Precomputed(file.sha256.clone())
+        } else {
+            SignableBody::Bytes(&[])
+        };
+        let signable =
+            SignableRequest::new(method.as_str(), url.as_str(), headers.iter().copied(), body)
+                .map_err(|_| "构建 S3 签名请求失败")?;
 
-        let key = encode_path(&key)?;
-        let url = self.build_put_url(&key)?;
-        let mut http_req = http::Request::put(url.as_str()).body(())?;
-        let host = http_req.uri().authority().ok_or("上传 URL 缺少 host")?;
-
-        let signable = SignableRequest::new(
-            "PUT",
-            url.as_str(),
-            std::iter::once(("host", host.as_str())),
-            SignableBody::Bytes(&body),
-        )
-        .map_err(|e| format!("构建签名请求失败: {}", e))?;
-
-        let identity = Credentials::new(
-            &self.access_key_id,
-            &self.secret_access_key,
-            None,
-            None,
-            "pic-rs",
-        )
-        .into();
+        let identity = self.credentials.clone().into();
 
         let mut settings = SigningSettings::default();
         settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
@@ -76,7 +100,7 @@ impl Backend for S3Uploader {
             .identity(&identity)
             .region(&self.region)
             .name("s3")
-            .time(SystemTime::now())
+            .time(time)
             .settings(settings)
             .build()
             .map_err(|e| format!("签名参数构建失败: {}", e))?
@@ -86,26 +110,17 @@ impl Backend for S3Uploader {
             .map_err(|e| format!("签名失败: {}", e))?
             .into_parts();
 
-        instructions.apply_to_request_http1x(&mut http_req);
-
-        let resp = self
-            .client
-            .put(url.clone())
-            .headers(http_req.into_parts().0.headers)
-            .body(body)
-            .send()?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            return Err(format!("S3 上传失败: HTTP {} {}", status, text).into());
+        for (name, value) in headers.into_iter().skip(1) {
+            http_req.headers_mut().insert(name, value.parse()?);
         }
-
-        Ok(self.public_url(&key, url).into())
+        instructions.apply_to_request_http1x(&mut http_req);
+        Ok(self
+            .client
+            .request(method, url.clone())
+            .headers(http_req.into_parts().0.headers))
     }
-}
 
-impl S3Uploader {
-    pub fn new(backend_name: &str, cfg: &toml::Table) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(backend_name: &str, cfg: &toml::Table) -> UploadResult<Self> {
         let access_key_id = config_get_str(backend_name, cfg, "access_key_id", None)?.to_string();
         let secret_access_key =
             config_get_str(backend_name, cfg, "secret_access_key", None)?.to_string();
@@ -115,25 +130,39 @@ impl S3Uploader {
             "endpoint_url",
             config_get_str(backend_name, cfg, "endpoint_url", Some(""))?,
         )?;
-        let path = config_get_str(backend_name, cfg, "path", Some(""))?.to_string();
+        let path = directory(backend_name, cfg)?;
+        if bucket.split('.').any(str::is_empty)
+            || !bucket
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || !region
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return Err("S3 bucket 或 region 格式无效".into());
+        }
+        let skip_existing = match cfg.get("skip_existing") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("skip_existing 必须为布尔值")?,
+        };
         let public_url_base = parse_base_url(
             "public_url_base",
             config_get_str(backend_name, cfg, "public_url_base", Some(""))?,
         )?;
 
         Ok(Self {
-            access_key_id,
-            secret_access_key,
+            credentials: Credentials::new(access_key_id, secret_access_key, None, None, "pic-rs"),
             region,
             bucket,
             endpoint_url,
             path,
             public_url_base,
-            client: Client::builder().redirect(Policy::none()).build()?,
+            client: client()?,
+            skip_existing,
         })
     }
 
-    fn build_put_url(&self, key: &str) -> UploadResult<Url> {
+    fn object_url(&self, key: &str) -> UploadResult<Url> {
         if let Some(endpoint) = &self.endpoint_url {
             Ok(append_path(endpoint, &format!("{}/{key}", self.bucket)))
         } else {
@@ -153,7 +182,7 @@ impl S3Uploader {
     }
 }
 
-fn parse_base_url(field: &str, value: &str) -> Result<Option<Url>, Box<dyn std::error::Error>> {
+fn parse_base_url(field: &str, value: &str) -> UploadResult<Option<Url>> {
     if value.is_empty() {
         return Ok(None);
     }
@@ -198,7 +227,7 @@ mod tests {
         .unwrap();
         let uploader = S3Uploader::new("s3", &config).unwrap();
         let key = encode_path("中文 #?%//photo-12345678.png").unwrap();
-        let upload = uploader.build_put_url(&key).unwrap();
+        let upload = uploader.object_url(&key).unwrap();
         assert_eq!(
             upload.as_str(),
             "http://localhost:9000/s3%20proxy/pictures/%E4%B8%AD%E6%96%87%20%23%3F%25//photo-12345678.png"
@@ -215,5 +244,44 @@ mod tests {
         assert!(encode_path("images/./photo.png").is_err());
         assert!(parse_base_url("endpoint_url", "https://example.com/#s3").is_err());
         assert!(parse_base_url("public_url_base", "https://example.com/?s3").is_err());
+    }
+
+    #[test]
+    fn signs_encoded_s3_paths_with_known_head_and_put_signatures() {
+        // Independent Python hashlib/hmac reference, 2024-01-01 00:00:00 UTC.
+        let config = toml::from_str(
+            r#"
+            access_key_id = "demo"
+            secret_access_key = "fake"
+            region = "us-east-1"
+            bucket = "photos"
+            endpoint_url = "http://localhost:9000"
+        "#,
+        )
+        .unwrap();
+        let uploader = S3Uploader::new("s3", &config).unwrap();
+        let file = UploadFile::new(std::path::Path::new("a.png"), b"abc".to_vec()).unwrap();
+        let url = uploader
+            .object_url("my%20images//%23/a-ba7816bf.png")
+            .unwrap();
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1704067200);
+        for (body, expected) in [
+            (
+                None,
+                "ac217b39b1ad913e0c034d4b29ecae08fb935980400934d9166ae7f89bc63381",
+            ),
+            (
+                Some(&file),
+                "06876f84a48089df1638efef8c15c5e95d438c09b3b2b764ecd8309372d8f6e0",
+            ),
+        ] {
+            let request = uploader
+                .signed_request(&url, body, time)
+                .unwrap()
+                .build()
+                .unwrap();
+            let auth = request.headers()["authorization"].to_str().unwrap();
+            assert_eq!(auth.split_once("Signature=").unwrap().1, expected);
+        }
     }
 }

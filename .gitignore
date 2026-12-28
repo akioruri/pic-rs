@@ -6,3 +6,5 @@ target
 
 # project
 config.toml
+.pic-rs.toml
+pic-rs.toml
